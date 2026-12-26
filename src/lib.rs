@@ -128,7 +128,8 @@ pub struct ValidationReport {
 }
 
 /// Signature for a user-provided checker function.
-pub type CheckerFn = Box<dyn Fn(&serde_json::Value) -> Result<ConstraintResult, String> + Send + Sync>;
+pub type CheckerFn =
+    Box<dyn Fn(&serde_json::Value) -> Result<ConstraintResult, String> + Send + Sync>;
 
 /// Engine that owns constraints, checkers, and results.
 pub struct ConstraintEngine {
@@ -306,25 +307,23 @@ impl ConstraintEngine {
 
             for attempt in 0..=constraint.max_retries {
                 match self.checkers.get(&constraint.check_fn) {
-                    Some(checker) => {
-                        match checker(context) {
-                            Ok(check_result) => {
-                                status = check_result.status;
-                                message = check_result.message;
-                                score = check_result.score;
-                                break;
-                            }
-                            Err(e) => {
-                                last_error = e;
-                                if attempt < constraint.max_retries {
-                                    std::thread::sleep(std::time::Duration::from_millis(
-                                        (100 * (attempt + 1)) as u64,
-                                    ));
-                                    continue;
-                                }
+                    Some(checker) => match checker(context) {
+                        Ok(check_result) => {
+                            status = check_result.status;
+                            message = check_result.message;
+                            score = check_result.score;
+                            break;
+                        }
+                        Err(e) => {
+                            last_error = e;
+                            if attempt < constraint.max_retries {
+                                std::thread::sleep(std::time::Duration::from_millis(
+                                    (100 * (attempt + 1)) as u64,
+                                ));
+                                continue;
                             }
                         }
-                    }
+                    },
                     None => {
                         status = ConstraintStatus::Skip;
                         message = "No checker registered".to_string();
@@ -349,11 +348,7 @@ impl ConstraintEngine {
                     .as_secs_f64()
                     - check_start)
                     * 1000.0,
-                ..ConstraintResult::new(
-                    cid.clone(),
-                    status.clone(),
-                    constraint.severity.clone(),
-                )
+                ..ConstraintResult::new(cid.clone(), status.clone(), constraint.severity.clone())
             };
 
             self.results.insert(cid.clone(), result.clone());
@@ -418,10 +413,22 @@ impl ConstraintEngine {
             )
             .unwrap(),
         );
-        log_entry.insert("report".to_string(), serde_json::to_value(report.total).unwrap());
-        log_entry.insert("passed".to_string(), serde_json::to_value(report.passed).unwrap());
-        log_entry.insert("failed".to_string(), serde_json::to_value(report.failed).unwrap());
-        log_entry.insert("score".to_string(), serde_json::to_value(report.score).unwrap());
+        log_entry.insert(
+            "report".to_string(),
+            serde_json::to_value(report.total).unwrap(),
+        );
+        log_entry.insert(
+            "passed".to_string(),
+            serde_json::to_value(report.passed).unwrap(),
+        );
+        log_entry.insert(
+            "failed".to_string(),
+            serde_json::to_value(report.failed).unwrap(),
+        );
+        log_entry.insert(
+            "score".to_string(),
+            serde_json::to_value(report.score).unwrap(),
+        );
         self.execution_log.push(log_entry);
 
         report
@@ -429,7 +436,10 @@ impl ConstraintEngine {
 
     /// Validate a batch of contexts.
     pub fn validate_batch(&mut self, contexts: Vec<serde_json::Value>) -> Vec<ValidationReport> {
-        contexts.into_iter().map(|ctx| self.validate(Some(&ctx))).collect()
+        contexts
+            .into_iter()
+            .map(|ctx| self.validate(Some(&ctx)))
+            .collect()
     }
 
     /// Retrieve the result for a single constraint.
@@ -475,7 +485,10 @@ impl ConstraintEngine {
             "constraints".to_string(),
             serde_json::to_value(self.constraints.len()).unwrap(),
         );
-        map.insert("enabled".to_string(), serde_json::to_value(enabled).unwrap());
+        map.insert(
+            "enabled".to_string(),
+            serde_json::to_value(enabled).unwrap(),
+        );
         map.insert(
             "checkers".to_string(),
             serde_json::to_value(self.checkers.len()).unwrap(),
@@ -594,9 +607,16 @@ mod tests {
         let mut c = Constraint::new("c1", "Always Pass");
         c.check_fn = "pass".to_string();
         engine.add(c);
-        engine.register_checker("pass", Box::new(|_| {
-            Ok(ConstraintResult::new("c1", ConstraintStatus::Pass, ConstraintSeverity::Error))
-        }));
+        engine.register_checker(
+            "pass",
+            Box::new(|_| {
+                Ok(ConstraintResult::new(
+                    "c1",
+                    ConstraintStatus::Pass,
+                    ConstraintSeverity::Error,
+                ))
+            }),
+        );
         let report = engine.validate(None);
         assert_eq!(report.passed, 1);
         assert_eq!(report.total, 1);
@@ -608,9 +628,16 @@ mod tests {
         let mut c = Constraint::new("c1", "Always Pass");
         c.check_fn = "pass".to_string();
         engine.add(c);
-        engine.register_checker("pass", Box::new(|_| {
-            Ok(ConstraintResult::new("c1", ConstraintStatus::Pass, ConstraintSeverity::Error))
-        }));
+        engine.register_checker(
+            "pass",
+            Box::new(|_| {
+                Ok(ConstraintResult::new(
+                    "c1",
+                    ConstraintStatus::Pass,
+                    ConstraintSeverity::Error,
+                ))
+            }),
+        );
         let contexts = vec![serde_json::json!({}), serde_json::json!({})];
         let reports = engine.validate_batch(contexts);
         assert_eq!(reports.len(), 2);
@@ -636,7 +663,12 @@ mod tests {
         assert!(c1.check_fn.starts_with("max_length_field1_10"));
         let c2 = min_length("id2", "name2", "field2", 5);
         assert!(c2.check_fn.starts_with("min_length_field2_5"));
-        let c3 = contains_any("id3", "name3", "field3", vec!["a".to_string(), "b".to_string()]);
+        let c3 = contains_any(
+            "id3",
+            "name3",
+            "field3",
+            vec!["a".to_string(), "b".to_string()],
+        );
         assert!(c3.check_fn.starts_with("contains_any_field3_"));
         let c4 = confidence_range("id4", "name4", "field4", 0.0, 1.0);
         assert!(c4.check_fn.starts_with("confidence_range_field4_0_1"));
