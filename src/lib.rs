@@ -1,23 +1,13 @@
 //! # plato-constraints
 //!
-//! Constraint assertion engine with forbidden pattern detection,
+//! Constraint assertion engine with built-in and custom checks,
 //! dependency resolution, scoring, and batch validation.
 //!
-//! ## Why Rust
-//!
-//! Validation engines are often hot paths in production. Rust eliminates
-//! GC pauses during batch evaluation and provides zero-cost abstractions
-//! for constraint scoring and dependency graph traversal.
-//!
-//! ## Why not Python
-//!
-//! Python dataclasses and dict-based context passing allocate heavily.
-//! For 10K constraints with 100 retries each, Python's allocation rate
-//! becomes a bottleneck. Rust structs are cache-friendly and borrow-checked.
+//! A constraint that cannot be checked is reported as failed.
 
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::collections::{BTreeMap, HashMap};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Severity level of a constraint violation.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -70,7 +60,7 @@ impl ConstraintResult {
             score: 1.0,
             checked_at: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
-                .unwrap()
+                .unwrap_or_default()
                 .as_secs_f64(),
             details: HashMap::new(),
             duration_ms: 0.0,
@@ -92,6 +82,57 @@ pub struct Constraint {
     pub retry_count: i32,
     pub max_retries: i32,
     pub weight: f64,
+    /// Set by the factory functions such as [`max_length`].
+    #[serde(default)]
+    pub builtin: Option<Builtin>,
+}
+
+/// A check the engine can run itself, on one field of a JSON object.
+/// A missing field or a field of the wrong type fails.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum Builtin {
+    /// At most `max` characters.
+    MaxLength { field: String, max: usize },
+    /// At least `min` characters.
+    MinLength { field: String, min: usize },
+    /// The string holds at least one of the patterns.
+    ContainsAny {
+        field: String,
+        patterns: Vec<String>,
+    },
+    /// A number from `min` to `max`, both included.
+    Range { field: String, min: f64, max: f64 },
+}
+
+impl Builtin {
+    fn check(&self, context: &serde_json::Value) -> Result<(), String> {
+        let text = |field: &str| {
+            context
+                .get(field)
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| format!("field '{field}' is not a string"))
+        };
+        let (ok, field) = match self {
+            Self::MaxLength { field, max } => (text(field)?.chars().count() <= *max, field),
+            Self::MinLength { field, min } => (text(field)?.chars().count() >= *min, field),
+            Self::ContainsAny { field, patterns } => {
+                let value = text(field)?;
+                (patterns.iter().any(|p| value.contains(p.as_str())), field)
+            }
+            Self::Range { field, min, max } => {
+                let value = context
+                    .get(field)
+                    .and_then(|v| v.as_f64())
+                    .ok_or_else(|| format!("field '{field}' is not a number"))?;
+                (value >= *min && value <= *max, field)
+            }
+        };
+        if ok {
+            Ok(())
+        } else {
+            Err(format!("field '{field}' does not meet the rule"))
+        }
+    }
 }
 
 impl Constraint {
@@ -108,6 +149,7 @@ impl Constraint {
             retry_count: 0,
             max_retries: 0,
             weight: 1.0,
+            builtin: None,
         }
     }
 }
@@ -133,13 +175,11 @@ pub type CheckerFn =
 
 /// Engine that owns constraints, checkers, and results.
 pub struct ConstraintEngine {
-    constraints: HashMap<String, Constraint>,
+    constraints: BTreeMap<String, Constraint>,
     checkers: HashMap<String, CheckerFn>,
     results: HashMap<String, ConstraintResult>,
-    dependency_graph: HashMap<String, Vec<String>>,
-    reverse_deps: HashMap<String, Vec<String>>,
     pub fail_fast: bool,
-    execution_log: Vec<HashMap<String, serde_json::Value>>,
+    executions: usize,
 }
 
 impl Default for ConstraintEngine {
@@ -151,13 +191,11 @@ impl Default for ConstraintEngine {
 impl ConstraintEngine {
     pub fn new() -> Self {
         Self {
-            constraints: HashMap::new(),
+            constraints: BTreeMap::new(),
             checkers: HashMap::new(),
             results: HashMap::new(),
-            dependency_graph: HashMap::new(),
-            reverse_deps: HashMap::new(),
             fail_fast: false,
-            execution_log: Vec::new(),
+            executions: 0,
         }
     }
 
@@ -168,20 +206,9 @@ impl ConstraintEngine {
         }
     }
 
-    /// Register a constraint.
+    /// Register a constraint. A constraint with the same id is replaced.
     pub fn add(&mut self, constraint: Constraint) {
-        let cid = constraint.id.clone();
-        for dep in &constraint.depends_on {
-            self.dependency_graph
-                .entry(cid.clone())
-                .or_default()
-                .push(dep.clone());
-            self.reverse_deps
-                .entry(dep.clone())
-                .or_default()
-                .push(cid.clone());
-        }
-        self.constraints.insert(cid, constraint);
+        self.constraints.insert(constraint.id.clone(), constraint);
     }
 
     /// Register a named checker function.
@@ -189,171 +216,116 @@ impl ConstraintEngine {
         self.checkers.insert(name.into(), f);
     }
 
-    /// Detect circular dependency chains using DFS.
+    /// Circular dependency chains, at most 100 of them.
     pub fn check_circular_deps(&self) -> Vec<Vec<String>> {
-        let mut cycles = Vec::new();
-        for cid in self.constraints.keys() {
-            let mut visited = HashSet::new();
-            let mut path = Vec::new();
-            self.dfs(cid, &mut visited, &mut path, &mut cycles);
-        }
-        cycles
-    }
-
-    fn dfs(
-        &self,
-        node: &str,
-        visited: &mut HashSet<String>,
-        path: &mut Vec<String>,
-        cycles: &mut Vec<Vec<String>>,
-    ) {
-        if let Some(pos) = path.iter().position(|p| p == node) {
-            cycles.push(
-                path[pos..]
-                    .iter()
-                    .cloned()
-                    .chain(std::iter::once(node.to_string()))
-                    .collect(),
-            );
-            return;
-        }
-        if visited.contains(node) {
-            return;
-        }
-        visited.insert(node.to_string());
-        path.push(node.to_string());
-        for dep in self.dependency_graph.get(node).unwrap_or(&Vec::new()) {
-            self.dfs(dep, visited, path, cycles);
-        }
-        path.pop();
+        self.walk().1
     }
 
     /// Return constraints in dependency order.
     pub fn topological_order(&self) -> Vec<String> {
-        let mut visited = HashSet::new();
-        let mut order = Vec::new();
-        for cid in self.constraints.keys() {
-            self.visit(cid, &mut visited, &mut order);
-        }
-        order
+        self.walk().0
     }
 
-    fn visit(&self, cid: &str, visited: &mut HashSet<String>, order: &mut Vec<String>) {
-        if visited.contains(cid) {
-            return;
+    /// Depth-first walk without recursion: (dependency order, cycles).
+    fn walk(&self) -> (Vec<String>, Vec<Vec<String>>) {
+        let mut order = Vec::new();
+        let mut cycles = Vec::new();
+        // false: on the current path; true: finished
+        let mut done: HashMap<&str, bool> = HashMap::new();
+        for root in self.constraints.values() {
+            if done.contains_key(root.id.as_str()) {
+                continue;
+            }
+            done.insert(&root.id, false);
+            let mut path: Vec<(&Constraint, usize)> = vec![(root, 0)];
+            while let Some(top) = path.last_mut() {
+                let (node, next) = *top;
+                top.1 += 1;
+                let Some(dep) = node.depends_on.get(next) else {
+                    done.insert(&node.id, true);
+                    order.push(node.id.clone());
+                    path.pop();
+                    continue;
+                };
+                let Some(child) = self.constraints.get(dep) else {
+                    continue;
+                };
+                match done.get(child.id.as_str()) {
+                    None => {
+                        done.insert(&child.id, false);
+                        path.push((child, 0));
+                    }
+                    Some(false) if cycles.len() < 100 => {
+                        let from = path.iter().position(|(c, _)| c.id == child.id);
+                        let mut cycle: Vec<String> = path[from.unwrap_or(0)..]
+                            .iter()
+                            .map(|(c, _)| c.id.clone())
+                            .collect();
+                        cycle.push(child.id.clone());
+                        cycles.push(cycle);
+                    }
+                    _ => {}
+                }
+            }
         }
-        visited.insert(cid.to_string());
-        for dep in self.dependency_graph.get(cid).unwrap_or(&Vec::new()) {
-            self.visit(dep, visited, order);
-        }
-        order.push(cid.to_string());
+        (order, cycles)
     }
 
     /// Run all enabled constraints against the given context.
+    ///
+    /// The checker is the one registered under `check_fn`, else under the
+    /// constraint id, else the built-in check. A constraint fails if it has
+    /// none, or if a dependency is missing, disabled or circular. It is
+    /// skipped if a dependency failed or was skipped. Only a pass scores.
     pub fn validate(&mut self, context: Option<&serde_json::Value>) -> ValidationReport {
         let context = context.unwrap_or(&serde_json::Value::Null);
-        let mut report = ValidationReport::default();
-        report.total = self.constraints.values().filter(|c| c.enabled).count();
-        let start = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs_f64();
-        let order = self.topological_order();
+        let start = Instant::now();
+        self.results.clear();
+        self.executions += 1;
+        let mut report = ValidationReport {
+            total: self.constraints.values().filter(|c| c.enabled).count(),
+            ..Default::default()
+        };
 
-        for cid in &order {
-            let constraint = match self.constraints.get(cid) {
-                Some(c) if c.enabled => c.clone(),
-                _ => {
-                    report.skipped += 1;
-                    continue;
-                }
-            };
-
-            // Check dependencies passed
-            let dep_failed = constraint.depends_on.iter().any(|dep_id| {
-                self.results
-                    .get(dep_id)
-                    .map(|r| r.status == ConstraintStatus::Fail)
-                    .unwrap_or(false)
-            });
-
-            if dep_failed {
-                let result = ConstraintResult {
-                    constraint_id: cid.clone(),
-                    status: ConstraintStatus::Skip,
-                    severity: constraint.severity.clone(),
-                    message: "Skipped: dependency failed".to_string(),
-                    score: 0.0,
-                    ..ConstraintResult::new(
-                        cid.clone(),
-                        ConstraintStatus::Skip,
-                        constraint.severity.clone(),
-                    )
-                };
-                report.skipped += 1;
-                self.results.insert(cid.clone(), result.clone());
-                report.results.push(result);
+        for cid in self.topological_order() {
+            let Some(constraint) = self.constraints.get(&cid).filter(|c| c.enabled) else {
                 continue;
-            }
-
-            let check_start = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_secs_f64();
-            let mut last_error = String::new();
-            let mut status = ConstraintStatus::Fail;
-            let mut message = String::new();
-            let mut score = 0.0;
-
-            for attempt in 0..=constraint.max_retries {
-                match self.checkers.get(&constraint.check_fn) {
-                    Some(checker) => match checker(context) {
-                        Ok(check_result) => {
-                            status = check_result.status;
-                            message = check_result.message;
-                            score = check_result.score;
-                            break;
-                        }
-                        Err(e) => {
-                            last_error = e;
-                            if attempt < constraint.max_retries {
-                                std::thread::sleep(std::time::Duration::from_millis(
-                                    (100 * (attempt + 1)) as u64,
-                                ));
-                                continue;
-                            }
-                        }
-                    },
-                    None => {
-                        status = ConstraintStatus::Skip;
-                        message = "No checker registered".to_string();
-                        break;
-                    }
-                }
-            }
-
-            let result = ConstraintResult {
-                constraint_id: cid.clone(),
-                status: status.clone(),
-                severity: constraint.severity.clone(),
-                message: if message.is_empty() {
-                    last_error
-                } else {
-                    message
-                },
-                score,
-                duration_ms: (SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap()
-                    .as_secs_f64()
-                    - check_start)
-                    * 1000.0,
-                ..ConstraintResult::new(cid.clone(), status.clone(), constraint.severity.clone())
             };
+            let check_start = Instant::now();
+            let mut result = ConstraintResult::new(
+                cid.clone(),
+                ConstraintStatus::Fail,
+                constraint.severity.clone(),
+            );
+            let states: Vec<_> = constraint
+                .depends_on
+                .iter()
+                .map(|d| self.results.get(d).map(|r| &r.status))
+                .collect();
+            if states
+                .iter()
+                .any(|s| matches!(s, Some(ConstraintStatus::Fail | ConstraintStatus::Skip)))
+            {
+                result.status = ConstraintStatus::Skip;
+                result.message = "Skipped: dependency failed".to_string();
+            } else if states.iter().any(|s| *s != Some(&ConstraintStatus::Pass)) {
+                result.message = "Dependency missing, disabled, circular or unfinished".to_string();
+            } else {
+                self.run(constraint, context, &mut result);
+            }
 
-            self.results.insert(cid.clone(), result.clone());
-            report.results.push(result.clone());
+            result.score = if result.status == ConstraintStatus::Pass {
+                if result.score.is_finite() {
+                    result.score.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+            result.duration_ms = check_start.elapsed().as_secs_f64() * 1000.0;
 
+            let status = result.status.clone();
             match status {
                 ConstraintStatus::Pass => report.passed += 1,
                 ConstraintStatus::Skip => report.skipped += 1,
@@ -366,72 +338,68 @@ impl ConstraintEngine {
                     }
                 }
             }
-
-            if self.fail_fast
-                && status == ConstraintStatus::Fail
-                && constraint.severity == ConstraintSeverity::Error
-            {
+            let stop = self.fail_fast
+                && status != ConstraintStatus::Pass
+                && status != ConstraintStatus::Skip
+                && constraint.severity == ConstraintSeverity::Error;
+            self.results.insert(cid, result.clone());
+            report.results.push(result);
+            if stop {
                 break;
             }
         }
+        // Constraints not reached because of fail_fast
+        report.skipped += report.total - report.results.len();
 
-        let total_weight: f64 = self
-            .constraints
-            .values()
-            .filter(|c| c.enabled)
-            .map(|c| c.weight)
-            .sum();
-        if total_weight > 0.0 {
-            report.score = self
-                .results
-                .iter()
-                .filter(|(cid, _)| {
-                    self.constraints
-                        .get(*cid)
-                        .map(|c| c.enabled)
-                        .unwrap_or(false)
-                })
-                .map(|(cid, result)| result.score * self.constraints.get(cid).unwrap().weight)
+        let weight = |c: &Constraint| {
+            if c.weight.is_finite() && c.weight > 0.0 {
+                c.weight
+            } else {
+                0.0
+            }
+        };
+        let enabled = self.constraints.values().filter(|c| c.enabled);
+        let total: f64 = enabled.clone().map(weight).sum();
+        if total > 0.0 && total.is_finite() {
+            report.score = enabled
+                .filter_map(|c| self.results.get(&c.id).map(|r| r.score * weight(c)))
                 .sum::<f64>()
-                / total_weight;
+                / total;
         }
-
-        report.duration_ms = (SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs_f64()
-            - start)
-            * 1000.0;
-        let mut log_entry = HashMap::new();
-        log_entry.insert(
-            "timestamp".to_string(),
-            serde_json::to_value(
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap()
-                    .as_secs_f64(),
-            )
-            .unwrap(),
-        );
-        log_entry.insert(
-            "report".to_string(),
-            serde_json::to_value(report.total).unwrap(),
-        );
-        log_entry.insert(
-            "passed".to_string(),
-            serde_json::to_value(report.passed).unwrap(),
-        );
-        log_entry.insert(
-            "failed".to_string(),
-            serde_json::to_value(report.failed).unwrap(),
-        );
-        log_entry.insert(
-            "score".to_string(),
-            serde_json::to_value(report.score).unwrap(),
-        );
-        self.execution_log.push(log_entry);
-
+        report.duration_ms = start.elapsed().as_secs_f64() * 1000.0;
         report
+    }
+
+    fn run(&self, c: &Constraint, context: &serde_json::Value, result: &mut ConstraintResult) {
+        let checker = self
+            .checkers
+            .get(&c.check_fn)
+            .or_else(|| self.checkers.get(&c.id));
+        let Some(checker) = checker else {
+            match c.builtin.as_ref().map(|b| b.check(context)) {
+                Some(Ok(())) => result.status = ConstraintStatus::Pass,
+                Some(Err(e)) => result.message = e,
+                None => result.message = "No checker registered".to_string(),
+            }
+            return;
+        };
+        // At most ten retries, so a bad setting cannot hang the run.
+        let retries = c.max_retries.clamp(0, 10) as u64;
+        for attempt in 0..=retries {
+            match checker(context) {
+                Ok(checked) => {
+                    result.status = checked.status;
+                    result.message = checked.message;
+                    result.score = checked.score;
+                    result.details = checked.details;
+                    return;
+                }
+                Err(e) => result.message = e,
+            }
+            if attempt < retries {
+                std::thread::sleep(Duration::from_millis(100 * (attempt + 1)));
+            }
+        }
     }
 
     /// Validate a batch of contexts.
@@ -503,7 +471,7 @@ impl ConstraintEngine {
         );
         map.insert(
             "executions".to_string(),
-            serde_json::to_value(self.execution_log.len()).unwrap(),
+            serde_json::to_value(self.executions).unwrap(),
         );
         map
     }
@@ -516,9 +484,13 @@ pub fn max_length(
     field: impl Into<String>,
     max: usize,
 ) -> Constraint {
-    let _field_name = field.into();
+    let field_name = field.into();
     let mut constraint = Constraint::new(id, name);
-    constraint.check_fn = format!("max_length_{}_{}", _field_name, max);
+    constraint.check_fn = format!("max_length_{}_{}", field_name, max);
+    constraint.builtin = Some(Builtin::MaxLength {
+        field: field_name,
+        max,
+    });
     constraint
 }
 
@@ -529,9 +501,13 @@ pub fn min_length(
     field: impl Into<String>,
     min: usize,
 ) -> Constraint {
-    let _field_name = field.into();
+    let field_name = field.into();
     let mut constraint = Constraint::new(id, name);
-    constraint.check_fn = format!("min_length_{}_{}", _field_name, min);
+    constraint.check_fn = format!("min_length_{}_{}", field_name, min);
+    constraint.builtin = Some(Builtin::MinLength {
+        field: field_name,
+        min,
+    });
     constraint
 }
 
@@ -542,9 +518,13 @@ pub fn contains_any(
     field: impl Into<String>,
     patterns: Vec<String>,
 ) -> Constraint {
-    let _field_name = field.into();
+    let field_name = field.into();
     let mut constraint = Constraint::new(id, name);
-    constraint.check_fn = format!("contains_any_{}_{:?}", _field_name, patterns);
+    constraint.check_fn = format!("contains_any_{}_{:?}", field_name, patterns);
+    constraint.builtin = Some(Builtin::ContainsAny {
+        field: field_name,
+        patterns,
+    });
     constraint
 }
 
@@ -556,9 +536,14 @@ pub fn confidence_range(
     min: f64,
     max: f64,
 ) -> Constraint {
-    let _field_name = field.into();
+    let field_name = field.into();
     let mut constraint = Constraint::new(id, name);
-    constraint.check_fn = format!("confidence_range_{}_{}_{}", _field_name, min, max);
+    constraint.check_fn = format!("confidence_range_{}_{}_{}", field_name, min, max);
+    constraint.builtin = Some(Builtin::Range {
+        field: field_name,
+        min,
+        max,
+    });
     constraint
 }
 
@@ -674,3 +659,122 @@ mod tests {
         assert!(c4.check_fn.starts_with("confidence_range_field4_0_1"));
     }
 }
+
+#[cfg(test)]
+mod fail_safe_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn failing() -> CheckerFn {
+        Box::new(|_| {
+            Ok(ConstraintResult::new(
+                "x",
+                ConstraintStatus::Fail,
+                ConstraintSeverity::Error,
+            ))
+        })
+    }
+
+    #[test]
+    fn checker_registered_under_the_id_is_called() {
+        let mut e = ConstraintEngine::new();
+        e.add(Constraint::new("c1", "n"));
+        e.register_checker("c1", failing());
+        let r = e.validate(None);
+        assert_eq!((r.failed, r.errors, r.skipped, r.score), (1, 1, 0, 0.0));
+    }
+
+    #[test]
+    fn missing_checker_fails() {
+        let mut e = ConstraintEngine::new();
+        e.add(Constraint::new("c1", "n"));
+        assert_eq!(e.validate(None).errors, 1);
+    }
+
+    #[test]
+    fn built_in_checks_run_and_match_plain_code() {
+        let mut seed = 1u64;
+        let mut next = |n: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 33) % n
+        };
+        for _ in 0..500 {
+            let s: String = (0..next(6))
+                .map(|_| ['a', 'b', 'é'][next(3) as usize])
+                .collect();
+            let n = next(6) as usize;
+            let x = next(10) as f64 / 10.0;
+            let ctx = json!({"s": s, "x": x});
+            for (c, want) in [
+                (max_length("c", "n", "s", n), s.chars().count() <= n),
+                (min_length("c", "n", "s", n), s.chars().count() >= n),
+                (
+                    contains_any("c", "n", "s", vec!["ab".into(), "é".into()]),
+                    s.contains("ab") || s.contains('é'),
+                ),
+                (
+                    confidence_range("c", "n", "x", 0.2, 0.6),
+                    (0.2..=0.6).contains(&x),
+                ),
+                (max_length("c", "n", "missing", n), false),
+                (confidence_range("c", "n", "s", 0.0, 1.0), false),
+            ] {
+                let mut e = ConstraintEngine::new();
+                e.add(c);
+                let r = e.validate(Some(&ctx));
+                assert_eq!(
+                    (r.passed, r.errors),
+                    (want as usize, !want as usize),
+                    "{ctx}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn nothing_runs_behind_a_failed_or_missing_dependency() {
+        let pass = || -> CheckerFn {
+            Box::new(|_| {
+                Ok(ConstraintResult::new(
+                    "x",
+                    ConstraintStatus::Pass,
+                    ConstraintSeverity::Error,
+                ))
+            })
+        };
+        let mut e = ConstraintEngine::new();
+        e.register_checker("p", pass());
+        e.register_checker("f", failing());
+        for (id, check, dep) in [
+            ("a", "f", None),
+            ("b", "p", Some("a")),
+            ("c", "p", Some("b")),
+            ("d", "p", Some("gone")),
+        ] {
+            let mut c = Constraint::new(id, id);
+            c.check_fn = check.into();
+            c.depends_on = dep.into_iter().map(String::from).collect();
+            e.add(c);
+        }
+        let r = e.validate(None);
+        assert_eq!((r.passed, r.failed, r.skipped), (0, 2, 2));
+    }
+
+    #[test]
+    fn long_and_circular_chains_do_not_overflow() {
+        let mut e = ConstraintEngine::new();
+        for i in 0..100_000 {
+            let mut c = Constraint::new(format!("{i:06}"), "n");
+            c.depends_on = vec![format!("{:06}", (i + 1) % 100_000)];
+            e.add(c);
+        }
+        assert_eq!(e.check_circular_deps().len(), 1);
+        let r = e.validate(None);
+        assert_eq!(r.passed, 0);
+        assert!(r.errors >= 1);
+    }
+}
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;
