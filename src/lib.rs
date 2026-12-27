@@ -1,10 +1,5 @@
-//! # plato-constraints
-//!
-//! Constraint assertion engine with built-in and custom checks,
-//! dependency resolution, scoring, and batch validation.
-//!
-//! A constraint that cannot be checked is reported as failed.
-
+#![doc = include_str!("../README.md")]
+#![forbid(unsafe_code)]
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -774,7 +769,3 @@ mod fail_safe_tests {
         assert!(r.errors >= 1);
     }
 }
-
-#[cfg(doctest)]
-#[doc = include_str!("../README.md")]
-struct ReadmeDoctests;
