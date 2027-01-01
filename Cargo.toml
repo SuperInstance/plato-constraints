@@ -1,9 +1,11 @@
 [package]
+readme = "README.md"
+documentation = "https://docs.rs/plato-constraints"
 categories = ["science"]
 keywords = ["plato", "ai", "tiles", "rooms"]
 repository = "https://github.com/SuperInstance/plato-constraints"
 name = "plato-constraints"
-version = "0.1.0"
+version = "0.2.1"
 edition = "2021"
 description = "Constraint assertion engine — forbidden patterns, validation, checking"
 license = "MIT"
